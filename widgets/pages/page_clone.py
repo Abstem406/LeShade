@@ -1,17 +1,32 @@
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from scripts_core.script_preset import (
+    PresetInfo,
+    missing_preset_effects,
+    parse_preset,
+    repositories_for_effect,
+)
 from scripts_core.script_shaders import ShadersWorker
+from scripts_core.shader_repositories import (
+    REPOSITORIES_BY_KEY,
+    resolve_repository_keys,
+)
 from utils.utils import get_renodx_assets
+from widgets.dialog_shaders import ShaderSelectionDialog
 
 
 class PageClone(QWidget):
@@ -20,158 +35,54 @@ class PageClone(QWidget):
     def __init__(self, is_addon_param: bool):
         super().__init__()
 
-        self.selections: list[str] = []
         self.is_addon: bool = is_addon_param
         self.game_name: str = ""
+        self.game_directory: str = ""
+        self.shader_selection: dict[str, set[str] | None] = {
+            "Crosire slim": None
+        }
+
+        self.preset_info: PresetInfo | None = None
+        self.preset_path: str = ""
+        self.preset_missing_effects: tuple[str, ...] = ()
 
         # create layout
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        widget_checkboxes = QWidget()
-        layout_checkboxes = QVBoxLayout(widget_checkboxes)
-        layout_checkboxes.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
         # create widgets
-        label_description = QLabel("Select as many repositories as you want.")
+        label_description = QLabel(
+            "Choose the shader repositories and the individual effects you "
+            "want to install."
+        )
         label_description.setStyleSheet("font-size: 12pt; font-weight: 100")
         label_description.setWordWrap(True)
 
-        self.scroll_area = QScrollArea()
-
-        self.cxb_crosire_slim = QCheckBox("Crosire slim")
-        self.lbl_crosire_slim = QLabel(
-            "Default crosire, eg: Deband, UIMask...")
-
-        self.cxb_crosire_legacy = QCheckBox("Crosire legacy")
-        self.lbl_crosire_legacy = QLabel(
-            "Legacy shaders from crosire, eg: AmbientLight."
+        layout_preset = QHBoxLayout()
+        self.btn_preset = QPushButton("Load preset (.ini)")
+        self.btn_preset.setToolTip(
+            "Read a shared ReShade preset and select the effects it uses"
         )
+        self.btn_clear_preset = QPushButton("Clear")
+        self.btn_clear_preset.setEnabled(False)
+        self.label_preset = QLabel("No preset selected")
+        self.label_preset.setWordWrap(True)
+        self.label_preset.setStyleSheet("font-size: 9pt; color: gray;")
 
-        self.cxb_sweet_fx = QCheckBox("Sweet FX")
-        self.lbl_sweet_fx = QLabel("SMAA, FXAA, CAS...")
-
-        self.cxb_prod80 = QCheckBox("Prod80")
-        self.lbl_prod80 = QLabel("Color grading shaders.")
-
-        self.cxb_quint = QCheckBox("qUINT")
-        self.lbl_quint = QLabel("MXAO, Lightroom, DOF, Bloom...")
-
-        self.cxb_immerse = QCheckBox("iMMERSE")
-        self.lbl_immerse = QLabel("MXAO, Sharpen and SMAA.")
-
-        self.cxb_mlut = QCheckBox("MLUT")
-        self.lbl_mlut = QLabel(
-            "<html>Big collection of multi-LUT. <span style='color: #FF5112'><strong>This repo is over 2GB</strong></span></html>"
+        self.btn_shaders = QPushButton("Select shader repositories and effects...")
+        self.btn_shaders.setToolTip(
+            "Open the repository tree and choose exactly which effects to install"
         )
-
-        self.cxb_insane = QCheckBox("Insane shaders")
-        self.lbl_insane = QLabel("Utility shaders, eg: Fog Removal.")
-
-        self.cxb_retro_arch = QCheckBox("RS Retro Arch")
-        self.lbl_retro_arch = QLabel("Shaders from RetroArch.")
-
-        self.cxb_crt_royale = QCheckBox("CRT Royale")
-        self.lbl_crt_royale = QLabel("CRT emulation shaders.")
-
-        self.cxb_glamarye = QCheckBox("Glamarye Fast Effects")
-        self.lbl_glamarye = QLabel("Faster shaders, eg: FXAA, AO, SHARPEN...")
-
-        self.cxb_reshade_hdr_shaders = QCheckBox("ReShade HDR Shaders")
-        self.lbl_reshade_hdr_shaders = QLabel(
-            "Democratisation of HDR analysis and other HDR things."
-        )
-
-        self.cxb_pumbo_auto_hdr = QCheckBox("Pumbo Auto HDR")
-        self.lbl_pumbo_auto_hdr = QLabel("Advanced ReShade AutoHDR.")
-
-        self.cxb_potato_fx = QCheckBox("PotatoFX")
-        self.lbl_potato_fx = QLabel(
-            "pCamera, pColorNoise, pColors, pPalletePopsterize..."
-        )
-
-        self.cxb_reshade_simple_hdr_shaders = QCheckBox(
-            "ReShade Simple HDR Shaders")
-        self.lbl_reshade_simple_hdr_shaders = QLabel(
-            "HDR-Compatible shaders that focus on eye-candy effects and basic adjustments."
-        )
-
-        self.cxb_list: list[QCheckBox] = [
-            self.cxb_crosire_slim,
-            self.cxb_crosire_legacy,
-            self.cxb_sweet_fx,
-            self.cxb_prod80,
-            self.cxb_quint,
-            self.cxb_immerse,
-            self.cxb_mlut,
-            self.cxb_insane,
-            self.cxb_retro_arch,
-            self.cxb_crt_royale,
-            self.cxb_glamarye,
-            self.cxb_reshade_hdr_shaders,
-            self.cxb_pumbo_auto_hdr,
-            self.cxb_potato_fx,
-            self.cxb_reshade_simple_hdr_shaders,
-        ]
-
-        self.cxb_dict: dict[str, dict[str, QCheckBox | QLabel]] = {
-            "crosire_slim": {
-                "checkbox": self.cxb_crosire_slim,
-                "label": self.lbl_crosire_slim,
-            },
-            "crosire_legacy": {
-                "checkbox": self.cxb_crosire_legacy,
-                "label": self.lbl_crosire_legacy,
-            },
-            "sweet_fx": {"checkbox": self.cxb_sweet_fx, "label": self.lbl_sweet_fx},
-            "prod80": {"checkbox": self.cxb_prod80, "label": self.lbl_prod80},
-            "quint": {"checkbox": self.cxb_quint, "label": self.lbl_quint},
-            "immerse": {"checkbox": self.cxb_immerse, "label": self.lbl_immerse},
-            "mlut": {"checkbox": self.cxb_mlut, "label": self.lbl_mlut},
-            "insane": {"checkbox": self.cxb_insane, "label": self.lbl_insane},
-            "retro_arch": {
-                "checkbox": self.cxb_retro_arch,
-                "label": self.lbl_retro_arch,
-            },
-            "crt_royale": {
-                "checkbox": self.cxb_crt_royale,
-                "label": self.lbl_crt_royale,
-            },
-            "glamarye": {"checkbox": self.cxb_glamarye, "label": self.lbl_glamarye},
-            "reshade_hdr_shaders": {
-                "checkbox": self.cxb_reshade_hdr_shaders,
-                "label": self.lbl_reshade_hdr_shaders,
-            },
-            "pumbo_auto_hdr": {
-                "checkbox": self.cxb_pumbo_auto_hdr,
-                "label": self.lbl_pumbo_auto_hdr,
-            },
-            "potato_fx": {"checkbox": self.cxb_potato_fx, "label": self.lbl_potato_fx},
-            "reshade_siple_hdr_shaders": {
-                "checkbox": self.cxb_reshade_simple_hdr_shaders,
-                "label": self.lbl_reshade_simple_hdr_shaders,
-            },
-        }
-
-        # Makes it comes checked because of ReShade.fxh
-        self.cxb_crosire_slim.setChecked(True)
-
-        for values in self.cxb_dict:
-            for key, value in self.cxb_dict[values].items():
-                if isinstance(value, QLabel):
-                    value.setStyleSheet("font-weight: 100;")
-                layout_checkboxes.addWidget(value)
+        self.label_shaders = QLabel("")
+        self.label_shaders.setWordWrap(True)
+        self.label_shaders.setStyleSheet("font-size: 9pt; color: gray;")
 
         # RenoDX
         self.renodx_assets: list[str] | None = None
         self.lbl_renodx = QLabel("RenoDX - Select game addon")
         self.renodx_addon = QComboBox()
-
-        layout_checkboxes.addSpacing(15)
-        layout_checkboxes.addWidget(self.lbl_renodx)
-        layout_checkboxes.addWidget(self.renodx_addon)
-
-        self.scroll_area.setWidget(widget_checkboxes)
+        self.renodx_addon.addItem("None")
+        self.renodx_addon.setEnabled(self.is_addon)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(True)
@@ -183,17 +94,276 @@ class PageClone(QWidget):
 
         # add widgets
         layout.addWidget(label_description)
-        layout.addWidget(self.scroll_area)
+
+        layout_preset.addWidget(self.btn_preset, 1)
+        layout_preset.addWidget(self.btn_clear_preset, 0)
+        layout.addLayout(layout_preset)
+        layout.addWidget(self.label_preset)
+
+        layout.addSpacing(8)
+        layout.addWidget(self.btn_shaders)
+        layout.addWidget(self.label_shaders)
+        layout.addSpacing(12)
+
+        layout.addWidget(self.lbl_renodx)
+        layout.addWidget(self.renodx_addon)
+        layout.addSpacing(12)
+
         layout.addWidget(self.progress_bar)
         layout.addWidget(self.btn_install)
         self.setLayout(layout)
 
-    # Have commented an option that returns the reno-dx item with the same first letter as the game
-    # cuz, tbh, there is no point to make it enabled by default. If someone enables addon, does not
-    # mean he wants to use reno_dx. Uncomment to implement again.
+        self.btn_preset.clicked.connect(self.on_load_preset_clicked)
+        self.btn_clear_preset.clicked.connect(self.on_clear_preset_clicked)
+        self.btn_shaders.clicked.connect(self.on_select_shaders_clicked)
+
+        self.update_shader_summary()
+
+    def selected_repositories(self) -> list[str]:
+        keys = list(self.shader_selection.keys())
+
+        # ReShade.fxh is provided by Crosire slim and almost every effect
+        # includes it, so keep it whenever shaders are installed.
+        if keys and "Crosire slim" not in keys:
+            keys.insert(0, "Crosire slim")
+
+        return resolve_repository_keys(keys)
+
+    def effect_filters(self) -> dict[str, tuple[str, ...] | None]:
+        filters: dict[str, tuple[str, ...] | None] = {}
+
+        for key in self.selected_repositories():
+            value = self.shader_selection.get(key)
+            filters[key] = None if value is None else tuple(sorted(value))
+
+        return filters
+
+    @Slot()
+    def on_select_shaders_clicked(self) -> None:
+        dialog = ShaderSelectionDialog(self.shader_selection, self)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.shader_selection = dialog.selection()
+            self.update_shader_summary()
+
+    def update_shader_summary(self) -> None:
+        repositories = self.selected_repositories()
+
+        if not repositories:
+            self.label_shaders.setText("No shaders selected")
+            self.label_shaders.setToolTip("")
+            return
+
+        effects = 0
+        full_repositories = 0
+        tooltip_lines = ["Selected repositories:"]
+
+        for key in repositories:
+            repository = REPOSITORIES_BY_KEY.get(key)
+            value = self.shader_selection.get(key)
+
+            if value is None:
+                full_repositories += 1
+
+                if repository is not None:
+                    effects += len(repository.effects)
+
+                tooltip_lines.append(f"- {key}: all effects")
+            else:
+                effects += len(value)
+                tooltip_lines.append(f"- {key}: {len(value)} effect(s)")
+
+        repository_word = "repository" if len(repositories) == 1 else "repositories"
+        effect_word = "effect" if effects == 1 else "effects"
+        text = (
+            f"{len(repositories)} {repository_word}, "
+            f"{effects} {effect_word}"
+        )
+
+        if full_repositories:
+            text += f" ({full_repositories} complete)"
+
+        if "MLUT" in repositories:
+            text += " - MLUT is over 2 GB"
+
+        self.label_shaders.setText(text)
+        self.label_shaders.setToolTip("\n".join(tooltip_lines))
+
+    def _preset_selection(
+        self, info: PresetInfo
+    ) -> dict[str, set[str] | None]:
+        selection: dict[str, set[str] | None] = {}
+
+        for effect in info.effects:
+            for key in repositories_for_effect(effect):
+                repository = REPOSITORIES_BY_KEY.get(key)
+
+                if repository is None:
+                    continue
+
+                if repository.all_effects:
+                    selection[key] = None
+                else:
+                    selection.setdefault(key, set()).add(Path(effect).name)
+
+        for key in info.repositories:
+            repository = REPOSITORIES_BY_KEY.get(key)
+
+            if repository is None:
+                continue
+
+            if key not in selection:
+                selection[key] = None
+
+        # ReShade.fxh and other base headers live in Crosire slim.
+        selection.setdefault("Crosire slim", None)
+
+        for key in resolve_repository_keys(selection.keys()):
+            selection.setdefault(key, None)
+
+        return selection
+
+    @Slot()
+    def on_load_preset_clicked(self) -> None:
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select a ReShade preset",
+            str(Path.home()),
+            "ReShade presets (*.ini *.txt)",
+        )
+
+        if not file_name:
+            return
+
+        try:
+            info: PresetInfo = parse_preset(file_name)
+        except Exception as e:
+            QMessageBox.warning(
+                self,
+                "Could not read the preset",
+                f"LeShade could not read this file:\n\n{e}",
+            )
+            return
+
+        if info.is_empty:
+            QMessageBox.warning(
+                self,
+                "Not a ReShade preset",
+                "No ReShade techniques or effects were found in this file. "
+                "Select a preset .ini (the one ReShade saves for a game), "
+                "not ReShade.ini.",
+            )
+            return
+
+        self.apply_preset_info(info)
+
+        if self.preset_missing_effects:
+            shown = "\n".join(
+                f"- {effect}" for effect in self.preset_missing_effects[:12]
+            )
+
+            if len(self.preset_missing_effects) > 12:
+                shown += f"\n... and {len(self.preset_missing_effects) - 12} more"
+
+            QMessageBox.warning(
+                self,
+                "Effects not found in the known repositories",
+                "The preset also uses these effects, which are not part of the "
+                "repositories LeShade can download and are not installed in the "
+                "game folder:\n\n"
+                f"{shown}\n\n"
+                "Install those shaders manually in "
+                "reshade-shaders/Shaders, otherwise ReShade will skip them.",
+            )
+
+    def apply_preset_info(self, info: PresetInfo) -> None:
+        self.preset_info = info
+        self.preset_path = info.path
+        self.preset_missing_effects = missing_preset_effects(
+            info, self.game_directory
+        )
+        self.shader_selection = self._preset_selection(info)
+        self.btn_clear_preset.setEnabled(True)
+
+        repositories = (
+            ", ".join(info.repositories)
+            if info.repositories
+            else "no matching repository"
+        )
+        text = f"Preset: {info.name} - {repositories}"
+
+        if self.preset_missing_effects:
+            text += f" ({len(self.preset_missing_effects)} missing effect(s))"
+        elif info.unknown_effects:
+            text += " (custom effects already installed)"
+
+        self.label_preset.setText(text)
+
+        tooltip_lines = [f"Effects: {len(info.effects)}"]
+
+        if info.effects:
+            tooltip_lines.append(", ".join(info.effects))
+
+        if self.preset_missing_effects:
+            tooltip_lines.append(
+                "Missing effects: " + ", ".join(self.preset_missing_effects)
+            )
+        elif info.unknown_effects:
+            tooltip_lines.append(
+                "Already installed custom effects: "
+                + ", ".join(info.unknown_effects)
+            )
+
+        self.label_preset.setToolTip("\n".join(tooltip_lines))
+        self.update_shader_summary()
+
+    @Slot()
+    def on_clear_preset_clicked(self) -> None:
+        self.preset_info = None
+        self.preset_path = ""
+        self.preset_missing_effects = ()
+        self.label_preset.setText("No preset selected")
+        self.label_preset.setToolTip("")
+        self.btn_clear_preset.setEnabled(False)
+
+    @Slot(str)
+    def on_preset_installed(self, destination: str) -> None:
+        self.preset_path = ""
+        self.label_preset.setText(
+            f"Preset installed: {Path(destination).name}"
+        )
+
+    @Slot(str)
+    def on_preset_error(self, message: str) -> None:
+        self.label_preset.setText("The preset could not be installed.")
+        QMessageBox.warning(
+            self,
+            "Preset not installed",
+            "The shaders were installed, but the preset could not be copied:\n\n"
+            f"{message}",
+        )
+
+    def set_game_name(self, value: str) -> None:
+        self.game_name = value
+        self.update_renodx()
+
+        if value and self.preset_path:
+            self.on_clear_preset_clicked()
+
+    def set_game_directory(self, value: str) -> None:
+        self.game_directory = value
+
+    def set_is_addon(self, value: bool) -> None:
+        self.is_addon = value
+        self.update_renodx()
+        self.update_renodx_selector()
+
     def update_renodx(self) -> None:
         if not self.is_addon:
-            self.renodx_addon.addItem("None")
+            if self.renodx_addon.findText("None") < 0:
+                self.renodx_addon.addItem("None")
+
+            self.renodx_addon.setCurrentText("None")
             self.renodx_addon.setEnabled(False)
             return
 
@@ -201,44 +371,10 @@ class PageClone(QWidget):
 
         if self.renodx_assets is None:
             self.renodx_assets = get_renodx_assets()
-
             self.renodx_addon.clear()
 
             if self.renodx_assets:
                 self.renodx_addon.addItems(self.renodx_assets)
-
-        # if self.renodx_assets and self.game_name:
-        #     self.set_renodx_selector_value(
-        #         self.game_name, self.renodx_assets, self.renodx_addon
-        #     )
-
-    # def set_renodx_selector_value(
-    #     self, game_name: str, asset_list: list[str] | None, selector: QComboBox
-    # ) -> None:
-    #     if not asset_list or not game_name:
-    #         return
-
-    #     first_char: str = game_name[0].lower()
-    #     pattern: str = "renodx-"
-    #     pattern_size: int = len(pattern)
-
-    #     for index, asset in enumerate(asset_list):
-    #         if (
-    #             asset.startswith(pattern)
-    #             and len(asset) > pattern_size
-    #             and asset[pattern_size] == first_char
-    #         ):
-    #             selector.setCurrentIndex(index)
-    #             return
-
-    def set_game_name(self, value: str) -> None:
-        self.game_name = value
-        self.update_renodx()
-
-    def set_is_addon(self, value: bool) -> None:
-        self.is_addon = value
-        self.update_renodx()
-        self.update_renodx_selector()
 
     def update_renodx_selector(self) -> None:
         # is_addon = True or False
@@ -246,23 +382,27 @@ class PageClone(QWidget):
         self.renodx_addon.updatesEnabled()
 
     def on_install(self, game_dir: str) -> None:
+        repositories = self.selected_repositories()
+
+        if (
+            not repositories
+            and self.renodx_addon.currentText() in ("", "None")
+            and not self.preset_path
+        ):
+            return
+
         self.start_animation()
-        self.append_selections(self.selections)
         self.start_clone(game_dir)
         self.btn_install.setEnabled(False)
 
-    def append_selections(self, selections: list[str]):
-        for checkbox in self.cxb_list:
-            if checkbox.isChecked():
-                selections.append(checkbox.text())
-
     def start_clone(self, game_dir: str) -> None:
-        if not self.selections and self.renodx_addon.currentText() == "None":
-            return
-
         self.clone_thread: QThread = QThread()
         self.clone_worker: ShadersWorker = ShadersWorker(
-            self.selections, self.renodx_addon.currentText(), game_dir
+            self.selected_repositories(),
+            self.renodx_addon.currentText(),
+            game_dir,
+            self.preset_path,
+            selected_effects=self.effect_filters(),
         )
 
         self.clone_worker.moveToThread(self.clone_thread)
@@ -273,6 +413,8 @@ class PageClone(QWidget):
         # clone_finished
         self.clone_worker.clone_finished.connect(self.on_success)
         self.clone_worker.clone_finished.connect(self.on_error)
+        self.clone_worker.preset_installed.connect(self.on_preset_installed)
+        self.clone_worker.preset_error.connect(self.on_preset_error)
 
         self.clone_worker.clone_finished.connect(self.clone_thread.quit)
         self.clone_worker.clone_finished.connect(self.clone_worker.deleteLater)
@@ -292,13 +434,14 @@ class PageClone(QWidget):
             self.progress_bar.setFormat("Installation finished!")
             self.clone_finished.emit(value)
 
-            for checkbox in self.cxb_list:
-                checkbox.setChecked(False)
+            self.shader_selection = {"Crosire slim": None}
+            self.update_shader_summary()
 
     @Slot(bool)
     def on_error(self, value: bool) -> None:
         self.btn_install.setEnabled(True)
         if not value:
+            self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
             self.progress_bar.setFormat("Failed shader process")
             self.clone_finished.emit(value)

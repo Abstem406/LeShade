@@ -5,86 +5,107 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from scripts_core.script_preset import install_preset
+from scripts_core.shader_repositories import (
+    REPOSITORIES,
+    resolve_repository_keys,
+)
 from utils.utils import generic_download, unzip_file
 
-REPO_SHADERS = {
-    "Crosire slim": {
-        "url": "https://github.com/crosire/reshade-shaders",
-        "branch": "slim",
-    },
-    "Crosire legacy": {
-        "url": "https://github.com/crosire/reshade-shaders",
-        "branch": "legacy",
-    },
-    "Sweet FX": {"url": "https://github.com/CeeJayDK/SweetFX", "branch": "master"},
-    "Prod80": {
-        "url": "https://github.com/prod80/prod80-ReShade-Repository",
-        "branch": "master",
-    },
-    "qUINT": {"url": "https://github.com/martymcmodding/qUINT", "branch": "master"},
-    "iMMERSE": {"url": "https://github.com/martymcmodding/iMMERSE", "branch": "main"},
-    "MLUT": {"url": "https://github.com/TheGordinho/MLUT", "branch": "master"},
-    "Insane shaders": {
-        "url": "https://github.com/LordOfLunacy/Insane-Shaders",
-        "branch": "master",
-    },
-    "RS Retro Arch": {
-        "url": "https://github.com/Matsilagi/RSRetroArch",
-        "branch": "main",
-    },
-    "CRT Royale": {
-        "url": "https://github.com/akgunter/crt-royale-reshade",
-        "branch": "master",
-    },
-    "Glamarye Fast Effects": {
-        "url": "https://github.com/rj200/Glamarye_Fast_Effects_for_ReShade",
-        "branch": "main",
-    },
-    "ReShade HDR Shaders": {
-        "url": "https://github.com/EndlesslyFlowering/ReShade_HDR_shaders",
-        "branch": "master",
-    },
-    "Pumbo Auto HDR": {
-        "url": "https://github.com/Filoppi/PumboAutoHDR",
-        "branch": "master",
-    },
-    "PotatoFX": {
-        "url": "https://github.com/GimleLarpes/potatoFX",
-        "branch": "main",
-    },
-    "ReShade Simple HDR Shaders": {
-        "url": "https://github.com/MaxG2D/ReshadeSimpleHDRShaders",
-        "branch": "main",
-    },
+REPO_SHADERS: dict[str, dict[str, str]] = {
+    repository.key: {
+        "url": repository.url,
+        "branch": repository.branch,
+    }
+    for repository in REPOSITORIES
+}
+
+SKIP_SUFFIXES: set[str] = {
+    ".json",
+    ".md",
+    ".yml",
+    ".yaml",
+}
+
+SKIP_DIRECTORIES: set[str] = {
+    ".git",
+    ".github",
+    ".vscode",
+    "docs",
+    "download",
 }
 
 
 class ShadersWorker(QObject):
     clone_finished: Signal = Signal(bool)
+    preset_installed: Signal = Signal(str)
+    preset_error: Signal = Signal(str)
 
-    def __init__(self, selections: list[str], renodx_asset, game_dir):
+    def __init__(
+        self,
+        selections: list[str],
+        renodx_asset,
+        game_dir,
+        preset_path: str = "",
+        selected_effects: dict[str, set[str] | tuple[str, ...] | None] | None = None,
+    ):
         super().__init__()
 
-        self.selected_renodx_asset: str = renodx_asset
+        self.selected_renodx_asset: str = renodx_asset or "None"
         self.game_path: str = game_dir
-        self.selected_repos: list[str] = selections
+        self.selected_repos: list[str] = resolve_repository_keys(selections)
+        self.preset_path: str = preset_path
+        self.selected_effects = selected_effects or {}
         self.total_repos: int = 0
 
-        self.shader_temp_directory: str = os.path.join(self.game_path, ".shaders_temp")
-        self.shader_dir: str = os.path.join(self.game_path, "reshade-shaders/Shaders")
-        self.texture_dir: str = os.path.join(self.game_path, "reshade-shaders/Textures")
+        self.shader_temp_directory: str = os.path.join(
+            self.game_path, ".shaders_temp"
+        )
+        self.shader_dir: str = os.path.join(
+            self.game_path, "reshade-shaders/Shaders"
+        )
+        self.texture_dir: str = os.path.join(
+            self.game_path, "reshade-shaders/Textures"
+        )
+
+        # Normalise effect filters to lower-case basenames. A missing key or a
+        # None value means "install every effect from that repository".
+        self.effect_filters: dict[str, set[str] | None] = {}
+
+        for key, value in self.selected_effects.items():
+            if value is None:
+                self.effect_filters[key] = None
+            else:
+                self.effect_filters[key] = {
+                    Path(effect).name.casefold() for effect in value
+                }
 
     def run(self) -> None:
-        self.clean_temp()
-        asyncio.run(self.install_shaders())
-        self.organize_files(
-            self.shader_temp_directory, self.shader_dir, self.texture_dir
-        )
-        self.clean_temp()
+        try:
+            self.clean_temp()
+            asyncio.run(self.install_shaders())
+            self.organize_files()
+            self.copy_preset()
+            self.clone_finished.emit(True)
+        except Exception as e:
+            print(f"Error installing shaders: {e}")
+            self.clone_finished.emit(False)
+        finally:
+            self.clean_temp()
+
+    def copy_preset(self) -> None:
+        if not self.preset_path:
+            return
+
+        try:
+            destination: str = install_preset(self.preset_path, self.game_path)
+            self.preset_installed.emit(destination)
+        except Exception as e:
+            self.preset_error.emit(str(e))
 
     def clean_temp(self) -> None:
         if Path(self.shader_temp_directory).exists():
-            shutil.rmtree(self.shader_temp_directory)
+            shutil.rmtree(self.shader_temp_directory, ignore_errors=True)
 
     async def unzip_shader(
         self, shader_temp_dir: str, repo_name: str, zipped_dir: str
@@ -118,8 +139,12 @@ class ShadersWorker(QObject):
             self.total_repos = len(self.selected_repos)
             current_repo: int = 0
 
-            # Download RenoDX addon asset if selected (must run even when no shader repos are selected)
-            renodx_url: str = f"https://github.com/clshortfuse/renodx/releases/download/snapshot/{self.selected_renodx_asset}"
+            # Download RenoDX addon asset if selected (must run even when no
+            # shader repos are selected).
+            renodx_url: str = (
+                "https://github.com/clshortfuse/renodx/releases/download/"
+                f"snapshot/{self.selected_renodx_asset}"
+            )
             renodx_asset_dir: str = os.path.join(
                 self.game_path, renodx_url.split("/")[-1].strip()
             )
@@ -131,19 +156,18 @@ class ShadersWorker(QObject):
                 if not repo_data:
                     continue
 
-                # Shaders
                 repo_name: str = repo_key
                 repo_branch: str = repo_data["branch"]
                 repo_url: str = repo_data["url"]
 
-                shader_url: str = f"{repo_url}/archive/refs/heads/{repo_branch}.zip"
-
+                shader_url: str = (
+                    f"{repo_url}/archive/refs/heads/{repo_branch}.zip"
+                )
                 zipped_shader_dir: str = os.path.join(
                     self.shader_temp_directory, f"{repo_name}.zip"
                 )
 
                 await self.download_shaders(shader_url, zipped_shader_dir)
-
                 await self.unzip_shader(
                     self.shader_temp_directory, repo_name, zipped_shader_dir
                 )
@@ -152,27 +176,146 @@ class ShadersWorker(QObject):
         except Exception as e:
             raise IOError(f"Downloading shaders failed: {e}") from e
 
-    def organize_files(
-        self, shader_temp_dir: str, shaders_dir: str, textures_dir: str
-    ) -> None:
+    def _find_content_dir(self, root: Path, wanted: str) -> Path | None:
+        """Find a Shaders/Textures directory ignoring case."""
+
         try:
-            for root, dirs, files in os.walk(shader_temp_dir):
-                if ".git" in root:
+            for entry in root.iterdir():
+                if entry.is_dir() and entry.name.casefold() == wanted.casefold():
+                    return entry
+        except OSError:
+            return None
+
+        root_depth = len(root.parts)
+
+        for dirpath, dirnames, _ in os.walk(root):
+            current = Path(dirpath)
+
+            if len(current.parts) - root_depth >= 4:
+                dirnames[:] = []
+                continue
+
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name.casefold() not in SKIP_DIRECTORIES
+            ]
+
+            for name in dirnames:
+                if name.casefold() == wanted.casefold():
+                    return current / name
+
+        return None
+
+    def _effect_is_selected(self, repo_key: str, filename: str) -> bool:
+        if repo_key not in self.effect_filters:
+            return True
+
+        selected = self.effect_filters[repo_key]
+
+        if selected is None:
+            return True
+
+        return Path(filename).name.casefold() in selected
+
+    def _copy_shader_tree(self, source: Path, repo_key: str) -> None:
+        for dirpath, dirnames, filenames in os.walk(source):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name.casefold() not in SKIP_DIRECTORIES
+            ]
+
+            relative = Path(dirpath).relative_to(source)
+            destination = Path(self.shader_dir) / relative
+            destination.mkdir(parents=True, exist_ok=True)
+
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                suffix = path.suffix.casefold()
+
+                if suffix in SKIP_SUFFIXES:
+                    continue
+
+                if suffix in {".fx", ".addonfx"} and not self._effect_is_selected(
+                    repo_key, filename
+                ):
                     continue
 
                 try:
-                    for dir in dirs:
-                        src_dir: str = os.path.join(root, dir)
+                    shutil.copy2(path, destination / filename)
+                except OSError as e:
+                    raise IOError(f"Failed to copy {path}: {e}") from e
 
-                        if dir == "Shaders":
-                            shutil.copytree(src_dir, shaders_dir, dirs_exist_ok=True)
+    def _copy_root_shaders(self, source: Path, repo_key: str) -> None:
+        """Copy effects kept outside a Shaders directory (some repos do this)."""
 
-                        if dir == "Textures":
-                            shutil.copytree(src_dir, textures_dir, dirs_exist_ok=True)
-                except Exception as e:
-                    raise IOError(f"Failed to organize files: {e}") from e
-            self.clone_finished.emit(True)
-        except Exception as e:
-            # I've already over the except on the inner try
-            print(e)
-            self.clone_finished.emit(False)
+        for dirpath, dirnames, filenames in os.walk(source):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name.casefold() not in SKIP_DIRECTORIES
+                and name.casefold() not in {"shaders", "textures"}
+            ]
+
+            relative = Path(dirpath).relative_to(source)
+            destination = Path(self.shader_dir) / relative
+
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                suffix = path.suffix.casefold()
+
+                if suffix in {".fx", ".addonfx"}:
+                    if not self._effect_is_selected(repo_key, filename):
+                        continue
+                elif suffix != ".fxh":
+                    continue
+
+                destination.mkdir(parents=True, exist_ok=True)
+
+                try:
+                    shutil.copy2(path, destination / filename)
+                except OSError as e:
+                    raise IOError(f"Failed to copy {path}: {e}") from e
+
+    def _find_texture_dir(
+        self, repo_dir: Path, shader_source: Path | None
+    ) -> Path | None:
+        candidates = []
+
+        if shader_source is not None:
+            candidates.append(shader_source.parent / "Textures")
+
+        candidates.append(repo_dir / "Textures")
+
+        for candidate in candidates:
+            if candidate.is_dir():
+                return candidate
+
+        return self._find_content_dir(repo_dir, "Textures")
+
+    def organize_files(self) -> None:
+        for repo_key in self.selected_repos:
+            repo_dir = Path(self.shader_temp_directory) / repo_key
+
+            if not repo_dir.is_dir():
+                continue
+
+            shader_source = self._find_content_dir(repo_dir, "Shaders")
+
+            if shader_source is not None:
+                self._copy_shader_tree(shader_source, repo_key)
+
+            self._copy_root_shaders(repo_dir, repo_key)
+
+            texture_source = self._find_texture_dir(repo_dir, shader_source)
+
+            if texture_source is not None:
+                try:
+                    shutil.copytree(
+                        texture_source,
+                        self.texture_dir,
+                        dirs_exist_ok=True,
+                    )
+                except OSError as e:
+                    raise IOError(f"Failed to copy textures: {e}") from e

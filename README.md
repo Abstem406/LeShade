@@ -20,8 +20,11 @@ LeShade is a reshade manager for linux. Think of a mod manager, but specifically
 - ReShade with **addon** and **non-addon** versions
 - ReShade with release versions support
 - Uninstalling ReShade per game basis from previous installations
-- Many shaders repositories
+- Many shaders repositories *(70 packs with per-effect selection)*
 - RenoDX support _(snapshot releases)_
+- Automatic game API detection *(D3D 8/9/10/11/12, OpenGL and Vulkan)*
+- Steam library scanner that finds installed games and their main executable
+- Shared ReShade preset import: selects the individual effects it uses and makes the preset active
 
 ## Dependencies
 The project depends on [wine](https://www.winehq.org/) so it can install and remove registry keys on your game prefix. Please install it.
@@ -30,6 +33,19 @@ The project depends on [wine](https://www.winehq.org/) so it can install and rem
 - Debian/Ubuntu: `sudo apt install wine`
 ## Usage
 The program itself is very intuitive, so if you already used a mod manager or even the ReShade installer *"à la"* wizard you will likely not have any problems. Even though I have made a [video guide](https://www.youtube.com/watch?v=g4NVwnM8mL0). You can download the AppImage or Flatpak version on the [release page](https://github.com/Ishidawg/LeShade/releases).
+
+### API detection and Steam libraries
+When you select a game executable (or pick a game with the **Steam** button), LeShade reads the PE imports, the Unity/Unreal logs left by previous runs and the runtime files shipped with the game to guess which graphics API it uses, then selects the matching radio button automatically. The result includes a confidence hint because packed games or launchers can hide the real backend; you can always override the selection manually.
+
+The **Steam** button reads your local `libraryfolders.vdf` and `appmanifest_*.acf` files, so it also sees extra Steam libraries, Flatpak installs and games installed on other drives. Games with a native Linux build (no `.exe`) are listed but cannot be used with ReShade.
+
+### Shader repositories and effects
+Use **Select shader repositories and effects...** to open the repository tree. Every pack can be expanded to choose the individual effects you want; headers, shared files and textures are always copied so the selected effects compile. Required packs are added automatically (for example Ann-ReShade needs CShade).
+
+### Shared ReShade presets
+On the shader selection page you can use **Load preset (.ini)** to import a preset shared by someone else. LeShade reads the `Techniques` entries and the `[Effect.fx]` sections, then selects the exact effects used by the preset and their repositories. Effects that do not belong to any of the built-in repositories are listed with a warning so you can install them manually; if the effect is already present in the game's `reshade-shaders/Shaders` folder, it is not reported as missing.
+
+When you continue with the installation, the preset is copied into the game folder (without overwriting an existing preset with the same name) and `ReShade.ini` is updated so ReShade loads it at startup. The imported preset also appears in ReShade's own preset list.
 
 **AppImage Instructions:**
 1. Select `LeShade-x86_64.AppImage` that you have downloaded

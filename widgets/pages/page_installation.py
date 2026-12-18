@@ -1,7 +1,11 @@
 from PySide6.QtCore import QThread, Qt, Signal, Slot, QStandardPaths
+from scripts_core.script_detect_api import ApiDetection, detect_game_api
 from scripts_core.script_installation import InstallationWorker
 from utils.utils import dialog_box
+from widgets.dialog_steam import SteamGamesDialog
 from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
     QFileDialog,
     QGridLayout,
     QLineEdit,
@@ -18,6 +22,7 @@ from PySide6.QtWidgets import (
 import subprocess
 import shutil
 import os
+from pathlib import Path
 
 
 HOME = QStandardPaths.writableLocation(
@@ -41,6 +46,8 @@ class PageInstallation(QWidget):
         self.game_path: str = ""
         self.game_api: str = ""
         self.is_steam: bool = True
+        self.selected_from_steam: bool = False
+        self.api_detection: ApiDetection | None = None
 
         # create layout
         layout = QVBoxLayout()
@@ -58,6 +65,10 @@ class PageInstallation(QWidget):
 
         self.browse_input = QLineEdit()
         self.browse_button = QPushButton("browse")
+        self.btn_steam = QPushButton("Steam")
+        self.btn_steam.setToolTip(
+            "List games installed in your Steam libraries and detect their executable"
+        )
         self.use_native_dialog = QCheckBox("Use native file dialog")
 
         label_api = QLabel("Select game API")
@@ -73,6 +84,20 @@ class PageInstallation(QWidget):
         self.radio_vulkan = QRadioButton("Vulkan")
         self.radio_d3d12.setChecked(True)
 
+        self.api_radios: dict[str, QRadioButton] = {
+            self.radio_opengl.text(): self.radio_opengl,
+            self.radio_d3d8.text(): self.radio_d3d8,
+            self.radio_d3d9.text(): self.radio_d3d9,
+            self.radio_d3d10.text(): self.radio_d3d10,
+            self.radio_d3d11.text(): self.radio_d3d11,
+            self.radio_d3d12.text(): self.radio_d3d12,
+            self.radio_vulkan.text(): self.radio_vulkan,
+        }
+
+        self.label_detected = QLabel("")
+        self.label_detected.setWordWrap(True)
+        self.label_detected.setStyleSheet("font-size: 9pt; color: gray;")
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -86,10 +111,12 @@ class PageInstallation(QWidget):
 
         layout_browse.addWidget(self.browse_input)
         layout_browse.addWidget(self.browse_button)
+        layout_browse.addWidget(self.btn_steam)
         layout.addLayout(layout_browse)
         layout.addWidget(self.use_native_dialog)
         layout.addSpacing(10)
 
+        layout.addWidget(label_api)
         layout_api.addWidget(self.radio_opengl, 0, 0)
         layout_api.addWidget(self.radio_d3d8, 0, 1)
         layout_api.addWidget(self.radio_d3d9, 0, 2)
@@ -98,6 +125,7 @@ class PageInstallation(QWidget):
         layout_api.addWidget(self.radio_d3d12, 1, 2)
         layout_api.addWidget(self.radio_vulkan, 2, 1)
         layout.addLayout(layout_api)
+        layout.addWidget(self.label_detected)
         layout.addSpacing(10)
 
         layout.addWidget(self.progress_bar)
@@ -105,6 +133,8 @@ class PageInstallation(QWidget):
 
         # Connect functions and signals (if there's)
         self.browse_button.clicked.connect(self.on_browse_clicked)
+        self.browse_input.editingFinished.connect(self.on_path_edited)
+        self.btn_steam.clicked.connect(self.on_steam_clicked)
         self.btn_install.clicked.connect(self.on_install_clicked)
 
         self.setLayout(layout)
@@ -119,24 +149,106 @@ class PageInstallation(QWidget):
         file_name: tuple[str, str] = QFileDialog.getOpenFileName(
             self, "Select game executable", HOME, "Executables (*.exe)", options=options)
 
-        if file_name:
-            self.browse_input.setText(file_name[0])
-            self.game_path = file_name[0]
-            self.current_executable_path.emit(self.game_path)
+        if file_name and file_name[0]:
+            self.set_game_path(file_name[0])
+        else:
+            self.update_install_button()
+            self.progress_bar.reset()
 
-        self.update_install_button()
+    def on_path_edited(self) -> None:
+        path: str = self.browse_input.text().strip()
+
+        if path and path != self.game_path and Path(path).is_file():
+            self.set_game_path(path)
+        elif path != self.game_path:
+            self.game_path = path
+            self.selected_from_steam = False
+            self.update_install_button()
+
+            if path:
+                self.apply_detection(
+                    ApiDetection(source="executable not found"))
+            else:
+                self.label_detected.clear()
+                self.label_detected.setToolTip("")
+
+    def on_steam_clicked(self) -> None:
+        dialog: SteamGamesDialog = SteamGamesDialog(self)
+
+        if (
+            dialog.exec() == QDialog.DialogCode.Accepted
+            and dialog.selected_executable
+        ):
+            self.set_game_path(dialog.selected_executable, from_steam=True)
+
+    def set_game_path(self, path: str, from_steam: bool = False) -> None:
+        self.game_path = path
+        self.browse_input.setText(path)
+        self.current_executable_path.emit(path)
+        self.selected_from_steam = from_steam
         self.progress_bar.reset()
+        self.update_install_button()
+        self.auto_detect_api()
+
+    def auto_detect_api(self) -> None:
+        if not self.game_path or not Path(self.game_path).is_file():
+            self.apply_detection(
+                ApiDetection(source="executable not found"))
+            return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+
+        try:
+            detection: ApiDetection = detect_game_api(self.game_path)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self.apply_detection(detection)
+
+    def apply_detection(self, detection: ApiDetection) -> None:
+        self.api_detection = detection
+
+        if detection.api and detection.api in self.api_radios:
+            self.api_radios[detection.api].setChecked(True)
+            self.game_api = detection.api
+
+        if not detection.api:
+            self.label_detected.setText(
+                "API not detected - please select it manually.")
+            self.label_detected.setToolTip("")
+            return
+
+        text: str = f"Auto-detected: {detection.api}"
+
+        if detection.confidence == "low":
+            text += " (low confidence)"
+
+        text += f" - {detection.source}"
+        self.label_detected.setText(text)
+
+        if detection.alternatives:
+            self.label_detected.setToolTip(
+                "Other APIs found in the game files: "
+                + ", ".join(detection.alternatives)
+            )
+        else:
+            self.label_detected.setToolTip("")
 
     def start_installation(self) -> None:
         if self.game_api == "Vulkan":
-            self.is_steam = dialog_box(
-                parent=self,
-                title="Vulkan Installation",
-                icon=QMessageBox.Icon.Question,
-                text="Is your game on Steam?",
-                info_text="Steam uses a different path prefix.",
-                buttons=True,
-            )
+            is_steam_path: bool = "steamapps" in Path(self.game_path).parts
+
+            if self.selected_from_steam or is_steam_path:
+                self.is_steam = True
+            else:
+                self.is_steam = dialog_box(
+                    parent=self,
+                    title="Vulkan Installation",
+                    icon=QMessageBox.Icon.Question,
+                    text="Is your game on Steam?",
+                    info_text="Steam uses a different path prefix.",
+                    buttons=True,
+                )
 
         self.install_thread: QThread = QThread()
         self.install_worker: InstallationWorker = InstallationWorker(
@@ -197,20 +309,13 @@ class PageInstallation(QWidget):
             True) if self.game_path else self.btn_install.setEnabled(False)
 
     def api_selection(self) -> None:
-        available_api: dict = {
-            self.radio_opengl: self.radio_opengl.text(),
-            self.radio_d3d8: self.radio_d3d8.text(),
-            self.radio_d3d9: self.radio_d3d9.text(),
-            self.radio_d3d10: self.radio_d3d10.text(),
-            self.radio_d3d11: self.radio_d3d11.text(),
-            self.radio_d3d12: self.radio_d3d12.text(),
-            self.radio_vulkan: self.radio_vulkan.text()
-        }
-
-        for key, value in available_api.items():
-            if key.isChecked():
-                self.game_api = value
+        for label, radio in self.api_radios.items():
+            if radio.isChecked():
+                self.game_api = label
                 break
+
+        if not self.game_api:
+            self.game_api = self.radio_d3d12.text()
 
     def verify_wine(self) -> None:
         if self.game_api == "Vulkan":
